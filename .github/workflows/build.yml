@@ -719,7 +719,7 @@ jobs:
                   open(fp, 'w', encoding='utf-8').write(c)
 
           # 6. Match SM8650 6.1 cnss2.ko KCFI signature for update_status (uint32_t vs enum cnss_driver_status)
-          #    and stage platform/inc/*.h into ack-6.1/include/net/ so <net/cnss2.h> resolves cleanly
+          #    and stage platform/inc/*.h + Xiaomi hwid.h into ack-6.1 include paths
           for rel_p in ['platform/inc/cnss2.h', 'qcacld-3.0/core/pld/src/pld_pcie.c']:
               fp = os.path.join(wlan_dir, rel_p)
               if os.path.exists(fp):
@@ -733,6 +733,35 @@ jobs:
               for fn in os.listdir(plat_inc_dir):
                   if fn.endswith('.h'):
                       shutil.copy2(os.path.join(plat_inc_dir, fn), os.path.join(net_inc_dir, fn))
+
+          hwid_h = textwrap.dedent("""\
+              #ifndef __XIAOMI_HWID_H__
+              #define __XIAOMI_HWID_H__
+              #include <linux/types.h>
+              enum CountryType {
+                  CountryCN = 0x00,
+                  CountryGlobal = 0x01,
+                  CountryIndia = 0x02,
+                  CountryJapan = 0x03,
+                  INVALID = 0x04,
+                  CountryIDMax = 0x7FFFFFFF,
+              };
+              #define HARDWARE_PROJECT_P1    0xFFFF0001U
+              #define HARDWARE_PROJECT_P2    0xFFFF0002U
+              #define HARDWARE_PROJECT_P3    0xFFFF0003U
+              #define HARDWARE_PROJECT_P11U  0xFFFF0004U
+              #define HARDWARE_PROJECT_Q200  0xFFFF0005U
+              uint32_t get_hw_version_platform(void);
+              uint32_t get_hw_country_version(void);
+              #endif
+          """)
+          for hp in [
+              os.path.join(ws, 'ack-6.1', 'device', 'misc', 'hwid', 'hwid.h'),
+              os.path.join(ws, 'ack-6.1', 'include', 'hwid.h'),
+              os.path.join(ws, 'ack-6.1', 'include', 'linux', 'hwid.h'),
+          ]:
+              os.makedirs(os.path.dirname(hp), exist_ok=True)
+              open(hp, 'w', encoding='utf-8').write(hwid_h)
 
           print("All MiAirDrop 6.1.157 patches prepared cleanly!")
 
