@@ -693,6 +693,16 @@ jobs:
               ccflags-y += -I$(src) -I$(src)/include -DCONFIG_WONDER_SUPPORT=1
           """)
           open(os.path.join(wonder_dir, 'Kbuild'), 'w', encoding='utf-8').write(kbuild_w)
+
+          # 5. Patch qdf_mem IOMMU guards for ACK 6.1 gki_defconfig (which lacks CONFIG_ARM_SMMU / CONFIG_QCOM_IOMMU_UTIL)
+          for rel_p in ['qca-wifi-host-cmn/qdf/linux/src/i_qdf_mem.h', 'qca-wifi-host-cmn/qdf/inc/qdf_mem.h', 'qca-wifi-host-cmn/qdf/linux/src/qdf_mem.c']:
+              fp = os.path.join(wlan_dir, rel_p)
+              if os.path.exists(fp):
+                  c = open(fp, 'r', encoding='utf-8').read()
+                  c = c.replace('#if IS_ENABLED(CONFIG_QCOM_IOMMU_UTIL)', '#if 1')
+                  c = c.replace('#if IS_ENABLED(CONFIG_ARM_SMMU) && defined(ENABLE_SMMU_S1_TRANSLATION)', '#if defined(ENABLE_SMMU_S1_TRANSLATION)')
+                  open(fp, 'w', encoding='utf-8').write(c)
+
           print("All MiAirDrop 6.1.157 patches prepared cleanly!")
 
       - name: Compile MiAirDrop 6.1.157 Kernel Modules
