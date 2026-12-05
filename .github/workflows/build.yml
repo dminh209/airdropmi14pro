@@ -508,6 +508,89 @@ jobs:
               print("STDERR:", res.stderr[-3000:])
               raise RuntimeError("git apply wlan.patch failed!")
 
+          # 1b. Fix WCN7850 (kiwi_v2 + S24U amss20.bin) RX passthrough in dp_rx_null_q_desc_handle_be
+          # S24U firmware routes raw passthrough frames through NULL_Q_DESC; without this early
+          # hook (present in S24U's own qca_cld3_kiwi_v2.ko), packets are either dropped as
+          # "txrx_peer is NULL" or sent via dp_rx_deliver_raw() without a 12-byte radiotap header,
+          # causing ~10% wonder0 RX packet loss and collapsing iOS->Android TCP throughput!
+          dp_be_rx = os.path.join(wlan_dir, 'qca-wifi-host-cmn', 'dp', 'wifi3.0', 'be', 'dp_be_rx.c')
+          dpr = open(dp_be_rx, 'r', encoding='utf-8').read()
+          assert '#include "hal_be_api.h"' in dpr, "hal_be_api.h include not found in dp_be_rx.c"
+          dpr = dpr.replace(
+              '#include "hal_be_api.h"',
+              '#include "hal_be_api.h"\n#ifdef WLAN_FEATURE_WONDER_PASSTHROUGH\n#include <hal_api_mon.h>\n#endif',
+              1
+          )
+          null_q_anchor = '\tif (!txrx_peer &&\n\t    dp_rx_null_q_handle_invalid_peer_id_exception(soc, pool_id,\n\t\t\t\t\t\t\t  rx_tlv_hdr, nbuf))'
+          assert dpr.count(null_q_anchor) == 1, "dp_rx_null_q_desc_handle_be anchor not unique!"
+          null_q_hook = textwrap.dedent("""\
+          #ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
+          \tif (qdf_unlikely(HAL_IS_DECAP_FORMAT_RAW(soc->hal_soc, rx_tlv_hdr))) {
+          \t\tstruct dp_vdev *pt_vdev = NULL;
+          \t\tbool pt_vdev_ref = false;
+
+          \t\tif (txrx_peer && txrx_peer->vdev &&
+          \t\t    txrx_peer->vdev->opmode == wlan_op_mode_passthrough &&
+          \t\t    txrx_peer->vdev->rx_decap_type == htt_cmn_pkt_type_raw) {
+          \t\t\tpt_vdev = txrx_peer->vdev;
+          \t\t} else {
+          \t\t\tuint32_t vid;
+
+          \t\t\tfor (vid = 0; vid < MAX_VDEV_CNT; vid++) {
+          \t\t\t\tstruct dp_vdev *cand = dp_vdev_get_ref_by_id(soc, vid, DP_MOD_ID_RX_ERR);
+
+          \t\t\t\tif (!cand)
+          \t\t\t\t\tcontinue;
+          \t\t\t\tif (cand->opmode == wlan_op_mode_passthrough &&
+          \t\t\t\t    cand->rx_decap_type == htt_cmn_pkt_type_raw) {
+          \t\t\t\t\tpt_vdev = cand;
+          \t\t\t\t\tpt_vdev_ref = true;
+          \t\t\t\t\tbreak;
+          \t\t\t\t}
+          \t\t\t\tdp_vdev_unref_delete(soc, cand, DP_MOD_ID_RX_ERR);
+          \t\t\t}
+          \t\t}
+
+          \t\tif (pt_vdev) {
+          \t\t\tif (hal_rx_tlv_mpdu_fcs_err_get(soc->hal_soc, rx_tlv_hdr) ||
+          \t\t\t    hal_rx_tlv_mpdu_len_err_get(soc->hal_soc, rx_tlv_hdr)) {
+          \t\t\t\tif (pt_vdev_ref)
+          \t\t\t\t\tdp_vdev_unref_delete(soc, pt_vdev, DP_MOD_ID_RX_ERR);
+          \t\t\t\tgoto drop_nbuf;
+          \t\t\t}
+          \t\t\tif (txrx_peer && hal_rx_is_unicast(soc->hal_soc, rx_tlv_hdr)) {
+          \t\t\t\tstruct dp_peer *peer = dp_peer_get_ref_by_id(soc, txrx_peer->peer_id,
+          \t\t\t\t\t\t\t\t\t     DP_MOD_ID_RX_ERR);
+          \t\t\t\tif (peer) {
+          \t\t\t\t\tstruct dp_rx_tid *rx_tid = &peer->rx_tid[tid];
+          \t\t\t\t\tqdf_spin_lock_bh(&rx_tid->tid_lock);
+          \t\t\t\t\tif (!peer->rx_tid[tid].hw_qdesc_vaddr_unaligned)
+          \t\t\t\t\t\tdp_rx_tid_setup_wifi3(peer, BIT(tid),
+          \t\t\t\t\t\t\thal_get_rx_max_ba_window(soc->hal_soc, tid),
+          \t\t\t\t\t\t\tIEEE80211_SEQ_MAX);
+          \t\t\t\t\tqdf_spin_unlock_bh(&rx_tid->tid_lock);
+          \t\t\t\t\tdp_peer_unref_delete(peer, DP_MOD_ID_RX_ERR);
+          \t\t\t\t}
+          \t\t\t}
+          \t\t\tif (qdf_nbuf_is_frag(nbuf))
+          \t\t\t\tqdf_nbuf_pull_head(nbuf, soc->rx_pkt_tlv_size);
+          \t\t\telse
+          \t\t\t\tdp_rx_skip_tlvs(soc, nbuf, msdu_metadata.l3_hdr_pad);
+          \t\t\tqdf_nbuf_set_raw_frame(nbuf, 1);
+          \t\t\tqdf_nbuf_set_next(nbuf, NULL);
+          \t\t\tdp_rx_deliver_raw_passthru(pt_vdev, nbuf, txrx_peer, link_id);
+          \t\t\tif (pt_vdev_ref)
+          \t\t\t\tdp_vdev_unref_delete(soc, pt_vdev, DP_MOD_ID_RX_ERR);
+          \t\t\treturn QDF_STATUS_SUCCESS;
+          \t\t}
+          \t}
+          #endif
+
+          """)
+          dpr = dpr.replace(null_q_anchor, null_q_hook + null_q_anchor, 1)
+          open(dp_be_rx, 'w', encoding='utf-8').write(dpr)
+          print("Patched dp_be_rx.c dp_rx_null_q_desc_handle_be for WCN7850 raw passthrough RX!")
+
           # 2. Configure pineapple_gki_kiwi-v2_defconfig: enable Wonder Passthrough, disable IPA offload
           defcfg = os.path.join(wlan_dir, 'qcacld-3.0', 'configs', 'pineapple_gki_kiwi-v2_defconfig')
           cfg_txt = open(defcfg, 'r', encoding='utf-8').read()
@@ -669,12 +752,8 @@ jobs:
               '\tif (ctx->provider_node)\n\t\tcomponent_match_add_release(dev, &match, xiaomi_wonder_release_of,\n\t\t\t\t\t    xiaomi_wonder_compare_of, of_node_get(ctx->provider_node));\n\telse\n\t\tcomponent_match_add(dev, &match, xiaomi_wonder_compare_name, "qcom,cnss-vendor-wlan-wonder");'
           )
           mc = mc.replace(
-              '\tnode = of_find_node_by_path(provider_path);\n\tif (!node) {\n\t\tplatform_driver_unregister(&xiaomi_wonder_driver);\n\t\treturn -ENODEV;\n\t}',
+              '\tnode = of_find_node_by_path(provider_path);\n\tif (!node) {\n\t\tret = -ENODEV;\n\t\tgoto unregister_driver;\n\t}',
               '\tnode = of_find_node_by_path(provider_path);'
-          )
-          mc = mc.replace(
-              '\texplicit_master = platform_device_register_data(NULL, "xiaomi-wonder", -1,\n\t\t\t\t\t\t\t&node, sizeof(node));',
-              '\texplicit_master = node ? platform_device_register_data(NULL, "xiaomi-wonder", -1, &node, sizeof(node)) : platform_device_register_simple("xiaomi-wonder", -1, NULL, 0);'
           )
           open(mc_path, 'w', encoding='utf-8').write(mc)
 
