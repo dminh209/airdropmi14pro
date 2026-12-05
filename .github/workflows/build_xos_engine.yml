@@ -14,6 +14,96 @@ jobs:
           cd miairdrop
           echo "MiAirDrop commit: $(git rev-parse --short HEAD) - $(git log -1 --pretty=%s)"
 
+      - name: Patch xos_engine for QoS Data (A-MPDU TX) + MCS7 + TX Bursting
+        run: |
+          python3 - << 'EOF'
+          import pathlib
+
+          root = pathlib.Path("miairdrop")
+
+          # 1. owl/tx.c: use 802.11 QoS Data (0x0088) for unicast data frames (enables HW A-MPDU TX!)
+          tx_c = root / "xos_engine/owl/tx.c"
+          txt = tx_c.read_text(encoding="utf-8")
+          old_hdr = (
+              "int ieee80211_init_awdl_data_hdr(uint8_t *buf, const struct ether_addr *src, const struct ether_addr *dst,\n"
+              "                                 struct ieee80211_state *state) {\n"
+              "\treturn ieee80211_init_awdl_hdr(buf, src, dst, state, IEEE80211_FTYPE_DATA | IEEE80211_STYPE_DATA);\n"
+              "}"
+          )
+          new_hdr = (
+              "int ieee80211_init_awdl_data_hdr(uint8_t *buf, const struct ether_addr *src, const struct ether_addr *dst,\n"
+              "                                 struct ieee80211_state *state) {\n"
+              "\tif (!(dst->ether_addr_octet[0] & 0x01)) {\n"
+              "\t\tint len = ieee80211_init_awdl_hdr(buf, src, dst, state,\n"
+              "\t\t                                  IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA);\n"
+              "\t\tbuf[len] = 0x00;\n"
+              "\t\tbuf[len + 1] = 0x00;\n"
+              "\t\treturn len + 2;\n"
+              "\t}\n"
+              "\treturn ieee80211_init_awdl_hdr(buf, src, dst, state, IEEE80211_FTYPE_DATA | IEEE80211_STYPE_DATA);\n"
+              "}"
+          )
+          assert old_hdr in txt, "ieee80211_init_awdl_data_hdr pattern not found!"
+          tx_c.write_text(txt.replace(old_hdr, new_hdr, 1), encoding="utf-8")
+          print("[PATCH] owl/tx.c: Unicast QoS Data (0x0088) enabled")
+
+          # 2. android/io.c: bump VHT starting TX rate MCS 3 -> 7 and enlarge raw socket TX buffer (1MB)
+          io_c = root / "xos_engine/android/io.c"
+          itxt = io_c.read_text(encoding="utf-8")
+          old_rate = "WONDER_VEN_ATTR_FIXED_TX_RATE_GI_0_8_US, 2, 3)"
+          new_rate = "WONDER_VEN_ATTR_FIXED_TX_RATE_GI_0_8_US, 2, 7)"
+          assert old_rate in itxt, "fixed tx rate pattern not found!"
+          itxt = itxt.replace(old_rate, new_rate, 1)
+          old_buf = "setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf));"
+          new_buf = (
+              "setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf));\n"
+              "\tsetsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &rcvbuf, sizeof(rcvbuf));"
+          )
+          assert old_buf in itxt, "SO_RCVBUFFORCE pattern not found!"
+          itxt = itxt.replace(old_buf, new_buf, 1)
+          io_c.write_text(itxt, encoding="utf-8")
+          print("[PATCH] android/io.c: VHT 80MHz 2x2 MCS7 + 1MB SO_SNDBUF enabled")
+
+          # 3. android/core.c: burst up to 32 unicast frames per wakeup so WCN7850 aggregates A-MPDU
+          core_c = root / "xos_engine/android/core.c"
+          ctxt = core_c.read_text(encoding="utf-8")
+          old_ready = (
+              "void host_device_ready(struct ev_loop *loop, ev_io *handle, int revents) {\n"
+              "\t(void) loop;\n"
+              "\t(void) revents; /* should always be EV_READ */\n"
+              "\tstruct daemon_state *state = handle->data;\n"
+              "\n"
+              "\tint poll_result = poll_host_device(state); /* fill TX queues */\n"
+              "\tif (poll_result & POLL_NEW_MULTICAST)\n"
+              "\t\tawdl_send_multicast(loop, &state->ev_state.tx_mcast_timer, 0);\n"
+              "\tif (poll_result & POLL_NEW_UNICAST)\n"
+              "\t\tawdl_send_unicast(loop, &state->ev_state.tx_timer, 0);\n"
+              "}"
+          )
+          new_ready = (
+              "void host_device_ready(struct ev_loop *loop, ev_io *handle, int revents) {\n"
+              "\t(void) loop;\n"
+              "\t(void) revents; /* should always be EV_READ */\n"
+              "\tstruct daemon_state *state = handle->data;\n"
+              "\n"
+              "\tfor (int burst = 0; burst < 32; burst++) {\n"
+              "\t\tint poll_result = poll_host_device(state); /* fill TX queues */\n"
+              "\t\tif (!poll_result)\n"
+              "\t\t\tbreak;\n"
+              "\t\tif (poll_result & POLL_NEW_MULTICAST)\n"
+              "\t\t\tawdl_send_multicast(loop, &state->ev_state.tx_mcast_timer, 0);\n"
+              "\t\tif (poll_result & POLL_NEW_UNICAST)\n"
+              "\t\t\tawdl_send_unicast(loop, &state->ev_state.tx_timer, 0);\n"
+              "\t\tif (state->next)\n"
+              "\t\t\tbreak; /* slot busy, timer armed */\n"
+              "\t}\n"
+              "}"
+          )
+          assert old_ready in ctxt, "host_device_ready pattern not found!"
+          core_c.write_text(ctxt.replace(old_ready, new_ready, 1), encoding="utf-8")
+          print("[PATCH] android/core.c: 32-frame TX bursting enabled")
+          EOF
+
       - name: Build xos_bridge (with builtin OWL xos_engine)
         run: |
           python3 - << 'EOF'
