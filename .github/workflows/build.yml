@@ -485,6 +485,8 @@ jobs:
           mi_dir = os.path.join(ws, 'miairdrop')
 
           # 1. Apply MiAirDrop wlan.patch onto MiCode wlan (36df4730)
+          # Initialize isolated git repo in wlan_dir so git apply targets wlan_dir, not parent workspace!
+          subprocess.run(['git', 'init', '-q'], cwd=wlan_dir, check=True)
           patch_file = os.path.join(mi_dir, 'kernel', 'patches', 'wlan.patch')
           res = subprocess.run(
               ['git', 'apply', '--verbose', '--reject',
