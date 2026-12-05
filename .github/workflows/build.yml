@@ -677,6 +677,15 @@ jobs:
           m8 = re.sub(r'^\s*\.(add|remove|change)_chanctx\s*=.*$', '', m8, flags=re.M)
           open(m8_path, 'w', encoding='utf-8').write(m8)
 
+          # 4b2. Patch wonder/band_config.c and wonder/debugfs.c for Linux 6.1
+          bc_path = os.path.join(wonder_dir, 'band_config.c')
+          bc = open(bc_path, 'r', encoding='utf-8').read().replace('(const void __iftd __force *)', '')
+          open(bc_path, 'w', encoding='utf-8').write(bc)
+
+          df_path = os.path.join(wonder_dir, 'debugfs.c')
+          df = open(df_path, 'r', encoding='utf-8').read().replace('#include <linux/hex.h>', '#include <linux/kernel.h>')
+          open(df_path, 'w', encoding='utf-8').write(df)
+
           # 4c. Create clean Kbuild for wonder.ko
           kbuild_w = textwrap.dedent("""\
               obj-m += wonder.o
