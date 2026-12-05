@@ -1,0 +1,79 @@
+name: Build MiAirDrop xos_engine (6x Discovery + 2x Speed)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-xos-engine:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone wxxsfxyzm/MiAirDrop (latest main with xos_engine)
+        run: |
+          git clone --depth 1 https://github.com/wxxsfxyzm/MiAirDrop.git miairdrop
+          cd miairdrop
+          echo "MiAirDrop commit: $(git rev-parse --short HEAD) - $(git log -1 --pretty=%s)"
+
+      - name: Build xos_bridge (with builtin OWL xos_engine)
+        run: |
+          python3 - << 'EOF'
+          import importlib.util, os, pathlib, subprocess, sys
+
+          root = pathlib.Path("miairdrop").resolve()
+          spec = importlib.util.spec_from_file_location("miairdrop_build", root / "tools" / "build.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          # Locate Android NDK on GitHub Actions ubuntu-latest runner
+          ndk = None
+          for env_k in ("ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"):
+              v = os.environ.get(env_k)
+              if v and (pathlib.Path(v) / "build/cmake/android.toolchain.cmake").is_file():
+                  ndk = pathlib.Path(v)
+                  break
+          if ndk is None:
+              ndk = mod.find_ndk(None)
+          print(f"Using Android NDK: {ndk}")
+
+          bin_dir = mod.toolchain(ndk)
+          # Ensure target API exists in runner NDK sysroot (prefer android35)
+          syslib = bin_dir.parent / "sysroot/usr/lib/aarch64-linux-android"
+          apis = sorted([int(p.name) for p in syslib.iterdir() if p.is_dir() and p.name.isdigit()])
+          print(f"NDK available Android APIs: {apis[-5:]}")
+          if 35 not in apis and apis:
+              mod.API = f"android{apis[-1]}"
+              print(f"Adjusted mod.API to {mod.API}")
+
+          work = pathlib.Path("build_work").resolve()
+          out_dir = pathlib.Path("out_pkg").resolve()
+          work.mkdir(parents=True, exist_ok=True)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          out_bin = out_dir / "xos_bridge"
+          mod.build_xos_bridge(bin_dir, work, out_bin)
+
+          assert out_bin.is_file() and out_bin.stat().st_size > 50000, "xos_bridge build failed!"
+          print(f"[PASS] Built xos_bridge: {out_bin.stat().st_size} bytes")
+
+          # Verify ELF arch + NEEDED libs
+          subprocess.run(["file", str(out_bin)], check=True)
+          subprocess.run(["readelf", "-d", str(out_bin)], check=True)
+          EOF
+
+      - name: Build MiAirDrop-5GHz LSPosed APK v1.1.0 (optional)
+        continue-on-error: true
+        run: |
+          cd miairdrop/lsposed
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease
+          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -n "$APK" ]; then
+            cp "$APK" ../../out_pkg/MiAirDrop-5GHz-LSPosed-1.1.0.apk
+            echo "[PASS] Built $APK"
+          fi
+
+      - name: Upload xos_engine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: miairdrop-xos-engine-arm64
+          path: out_pkg/*
