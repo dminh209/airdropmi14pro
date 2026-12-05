@@ -511,9 +511,6 @@ jobs:
               'CONFIG_IPA_OFFLOAD', 'CONFIG_DP_IPA_OFFLOAD',
               'CONFIG_IPA_OPT_WIFI_DP', 'CONFIG_IPA_SET_RESET_TX_DB_PA',
               'CONFIG_WDI3_IPA_OVER_GSI', 'CONFIG_IPA_WDI_UNIFIED_API',
-              'CONFIG_WLAN_DP_LOCAL_PKT_CAPTURE',
-              'CONFIG_WLAN_TX_MON_2_0_Y_WLAN_DP_LOCAL_PKT_CAPTURE',
-              'CONFIG_WLAN_FEATURE_LOCAL_PKT_CAPTURE',
           ]:
               cfg_txt = re.sub(rf'^{ipa_k}=y$', f'{ipa_k}=n', cfg_txt, flags=re.M)
           open(defcfg, 'w', encoding='utf-8').write(cfg_txt)
@@ -900,8 +897,8 @@ jobs:
                       assert 672 in obj_sizes['net_ops_struct'], f"net_ops_struct={obj_sizes['net_ops_struct']}"
                       assert 144 in obj_sizes['wlan_drv_ops'], f"wlan_drv_ops={obj_sizes['wlan_drv_ops']}"
                       assert 168 in obj_sizes['pld_pcie_ops'], f"pld_pcie_ops={obj_sizes['pld_pcie_ops']}"
-                      bad_syms = [u for u in undefs if u.startswith('ipa_') or 'lpc' in u]
-                      assert not bad_syms, f"Forbidden IPA/LPC symbols: {bad_syms}"
+                      bad_syms = [u for u in undefs if u.startswith('ipa_') or u.startswith('oplus_')]
+                      assert not bad_syms, f"Forbidden IPA/Oplus symbols: {bad_syms}"
 
                   print(f"[PASS] {fn:32s} | size={sz_mb:5.2f}MB | this_module=0x440 | KCFI=0x36b1c5a6 | CRCs={len(vers)} (100% covered)")
 
