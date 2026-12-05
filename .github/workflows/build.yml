@@ -471,6 +471,14 @@ jobs:
                   if sym not in entries:
                       lines.append(vl)
 
+          extra_cnss = [
+              "0xa4e6d7ce\tcnss_audio_is_direct_link_supported\tdrivers/net/wireless/cnss2/cnss2\tEXPORT_SYMBOL\t",
+              "0xded66dbb\tcnss_get_audio_shared_iommu_group_cap\tdrivers/net/wireless/cnss2/cnss2\tEXPORT_SYMBOL\t",
+          ]
+          for vl in extra_cnss:
+              if vl.split('\t')[1] not in entries:
+                  lines.append(vl)
+
           with open(out_symvers, 'w', encoding='utf-8') as f:
               f.write('\n'.join(lines) + '\n')
           print(f"Generated {out_symvers} with {len(lines)} verified GKI + Shennong vendor symbol CRCs!")
@@ -722,6 +730,10 @@ jobs:
               if os.path.exists(fp):
                   c = open(fp, 'r', encoding='utf-8').read()
                   c = c.replace('enum cnss_driver_status status', 'uint32_t status')
+                  c = c.replace(
+                      'extern bool cnss_ipa_wlan_shared_smmu_supported(struct device *dev);',
+                      'static inline bool cnss_ipa_wlan_shared_smmu_supported(struct device *dev) { return false; }'
+                  )
                   open(fp, 'w', encoding='utf-8').write(c)
           net_inc_dir = os.path.join(ws, 'ack-6.1', 'include', 'net')
           os.makedirs(net_inc_dir, exist_ok=True)
