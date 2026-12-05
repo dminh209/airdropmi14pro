@@ -507,7 +507,14 @@ jobs:
               cfg_txt += '\nCONFIG_WLAN_FEATURE_WONDER_PASSTHROUGH=y\n'
           else:
               cfg_txt = re.sub(r'CONFIG_WLAN_FEATURE_WONDER_PASSTHROUGH=.*', 'CONFIG_WLAN_FEATURE_WONDER_PASSTHROUGH=y', cfg_txt)
-          for ipa_k in ['CONFIG_IPA_OFFLOAD', 'CONFIG_DP_IPA_OFFLOAD', 'CONFIG_IPA_WDI_UNIFIED_API', 'CONFIG_WLAN_FEATURE_LOCAL_PKT_CAPTURE']:
+          for ipa_k in [
+              'CONFIG_IPA_OFFLOAD', 'CONFIG_DP_IPA_OFFLOAD',
+              'CONFIG_IPA_OPT_WIFI_DP', 'CONFIG_IPA_SET_RESET_TX_DB_PA',
+              'CONFIG_WDI3_IPA_OVER_GSI', 'CONFIG_IPA_WDI_UNIFIED_API',
+              'CONFIG_WLAN_DP_LOCAL_PKT_CAPTURE',
+              'CONFIG_WLAN_TX_MON_2_0_Y_WLAN_DP_LOCAL_PKT_CAPTURE',
+              'CONFIG_WLAN_FEATURE_LOCAL_PKT_CAPTURE',
+          ]:
               cfg_txt = re.sub(rf'^{ipa_k}=y$', f'{ipa_k}=n', cfg_txt, flags=re.M)
           open(defcfg, 'w', encoding='utf-8').write(cfg_txt)
           print("Updated pineapple_gki_kiwi-v2_defconfig cleanly!")
@@ -694,14 +701,38 @@ jobs:
           """)
           open(os.path.join(wonder_dir, 'Kbuild'), 'w', encoding='utf-8').write(kbuild_w)
 
-          # 5. Patch qdf_mem IOMMU guards for ACK 6.1 gki_defconfig (which lacks CONFIG_ARM_SMMU / CONFIG_QCOM_IOMMU_UTIL)
+          # 5. Patch qdf_mem IOMMU guards + unconditional includes for ACK 6.1 gki_defconfig
+          iq_p = os.path.join(wlan_dir, 'qca-wifi-host-cmn/qdf/linux/src/i_qdf_mem.h')
+          if os.path.exists(iq_p):
+              c = open(iq_p, 'r', encoding='utf-8').read()
+              c = c.replace(
+                  '#include <qdf_status.h>',
+                  '#include <qdf_status.h>\n#include <linux/qcom-iommu-util.h>\n#include <pld_common.h>\n#include <linux/iommu.h>'
+              )
+              open(iq_p, 'w', encoding='utf-8').write(c)
           for rel_p in ['qca-wifi-host-cmn/qdf/linux/src/i_qdf_mem.h', 'qca-wifi-host-cmn/qdf/inc/qdf_mem.h', 'qca-wifi-host-cmn/qdf/linux/src/qdf_mem.c']:
               fp = os.path.join(wlan_dir, rel_p)
               if os.path.exists(fp):
                   c = open(fp, 'r', encoding='utf-8').read()
-                  c = c.replace('#if IS_ENABLED(CONFIG_QCOM_IOMMU_UTIL)', '#if 1')
-                  c = c.replace('#if IS_ENABLED(CONFIG_ARM_SMMU) && defined(ENABLE_SMMU_S1_TRANSLATION)', '#if defined(ENABLE_SMMU_S1_TRANSLATION)')
+                  c = c.replace('IS_ENABLED(CONFIG_QCOM_IOMMU_UTIL)', '1')
+                  c = c.replace('IS_ENABLED(CONFIG_ARM_SMMU)', '1')
                   open(fp, 'w', encoding='utf-8').write(c)
+
+          # 6. Match SM8650 6.1 cnss2.ko KCFI signature for update_status (uint32_t vs enum cnss_driver_status)
+          #    and stage platform/inc/*.h into ack-6.1/include/net/ so <net/cnss2.h> resolves cleanly
+          for rel_p in ['platform/inc/cnss2.h', 'qcacld-3.0/core/pld/src/pld_pcie.c']:
+              fp = os.path.join(wlan_dir, rel_p)
+              if os.path.exists(fp):
+                  c = open(fp, 'r', encoding='utf-8').read()
+                  c = c.replace('enum cnss_driver_status status', 'uint32_t status')
+                  open(fp, 'w', encoding='utf-8').write(c)
+          net_inc_dir = os.path.join(ws, 'ack-6.1', 'include', 'net')
+          os.makedirs(net_inc_dir, exist_ok=True)
+          plat_inc_dir = os.path.join(wlan_dir, 'platform', 'inc')
+          if os.path.isdir(plat_inc_dir):
+              for fn in os.listdir(plat_inc_dir):
+                  if fn.endswith('.h'):
+                      shutil.copy2(os.path.join(plat_inc_dir, fn), os.path.join(net_inc_dir, fn))
 
           print("All MiAirDrop 6.1.157 patches prepared cleanly!")
 
