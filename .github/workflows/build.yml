@@ -720,7 +720,8 @@ jobs:
           # 4a. Patch wonder/main.c for Linux 6.1 (table[2], non-const ctl_table, int remove, no-DT fallback)
           mc_path = os.path.join(wonder_dir, 'main.c')
           mc = open(mc_path, 'r', encoding='utf-8').read()
-          mc = mc.replace('struct ctl_table table[1];', 'struct ctl_table table[2];')
+          if 'struct ctl_table table[2];' not in mc:
+              mc = mc.replace('struct ctl_table table[1];', 'struct ctl_table table[2];')
           mc = mc.replace('static int xiaomi_wonder_enable(const struct ctl_table *table,', 'static int xiaomi_wonder_enable(struct ctl_table *table,')
           mc = mc.replace('static void xiaomi_wonder_remove(struct platform_device *pdev)', 'static int xiaomi_wonder_remove(struct platform_device *pdev)')
           mc = mc.replace('of_node_put(ctx->provider_node);\n}', 'of_node_put(ctx->provider_node);\n\treturn 0;\n}')
@@ -761,8 +762,7 @@ jobs:
           m8_path = os.path.join(wonder_dir, 'mac80211.c')
           m8 = open(m8_path, 'r', encoding='utf-8').read()
           m8 = m8.replace('static void wonder_stop(struct ieee80211_hw *hw, bool suspended)', 'static void wonder_stop(struct ieee80211_hw *hw)')
-          m8 = m8.replace('static int wonder_stop_nan(struct ieee80211_hw *hw,\n\t\t\t   struct ieee80211_vif *vif)', 'static void wonder_stop_nan(struct ieee80211_hw *hw,\n\t\t\t    struct ieee80211_vif *vif)')
-          m8 = m8.replace('static int wonder_stop_nan(struct ieee80211_hw *hw, struct ieee80211_vif *vif)', 'static void wonder_stop_nan(struct ieee80211_hw *hw, struct ieee80211_vif *vif)')
+          m8 = re.sub(r'static\s+int\s+wonder_stop_nan\s*\(([^)]*)\)', r'static void wonder_stop_nan(\1)', m8, count=1)
           m8 = re.sub(r'(static void wonder_stop_nan\([^)]*\)\s*\{[^}]*?)return\s+0\s*;', r'\1return;', m8, flags=re.S)
           m8 = m8.replace('struct ieee80211_sta *sta = link_sta->sta;', 'struct ieee80211_sta *sta = container_of(link_sta, struct ieee80211_sta, deflink);')
           m8 = re.sub(r'^\s*\.(add|remove|change)_chanctx\s*=.*$', '', m8, flags=re.M)
@@ -1005,4 +1005,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: airdrop-drivers-sm8650-61157-miairdrop
-          path: ${{ github.workspace }}/output/airdrop-drivers-sm8650-61157-miairdrop.zip
+          path: ${{ github.workspace }}/output/airdrop-8gen3-261208.zip
