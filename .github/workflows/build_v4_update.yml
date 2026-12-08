@@ -1,0 +1,390 @@
+name: Build MiAirDrop v4 Update (2026.12.06.5 wonder.ko + xos_bridge for Shennong 6.1.157)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-v4-update:
+    name: Build 2026.12.06.5 xos_bridge + Shennong 6.1.157 wonder.ko
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone wxxsfxyzm/MiAirDrop (latest main 2026.12.06.5+)
+        run: |
+          git clone --depth 1 https://github.com/wxxsfxyzm/MiAirDrop.git "$GITHUB_WORKSPACE/miairdrop"
+          cd "$GITHUB_WORKSPACE/miairdrop"
+          echo "MiAirDrop commit: $(git rev-parse --short HEAD) - $(git log -1 --pretty=%s)"
+          test -f xos_engine/android/hopping.c || { echo "FATAL: hopping.c missing (not 2026.12.06.5+)"; exit 1; }
+
+      - name: Build xos_bridge (2026.12.06.5 TX A-MSDU + VHT MCS9 + RX 3895B + 5GHz Hopping)
+        shell: python
+        run: |
+          import importlib.util, os, pathlib, subprocess
+
+          ws = pathlib.Path(os.environ['GITHUB_WORKSPACE'])
+          root = (ws / "miairdrop").resolve()
+          spec = importlib.util.spec_from_file_location("miairdrop_build", root / "tools" / "build.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          ndk = None
+          for env_k in ("ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"):
+              v = os.environ.get(env_k)
+              if v and (pathlib.Path(v) / "build/cmake/android.toolchain.cmake").is_file():
+                  ndk = pathlib.Path(v)
+                  break
+          if ndk is None:
+              ndk = mod.find_ndk(None)
+          print(f"Using Android NDK for xos_bridge: {ndk}")
+
+          bin_dir = mod.toolchain(ndk)
+          syslib = bin_dir.parent / "sysroot/usr/lib/aarch64-linux-android"
+          apis = sorted([int(p.name) for p in syslib.iterdir() if p.is_dir() and p.name.isdigit()])
+          print(f"NDK available Android APIs: {apis[-5:]}")
+          if 35 not in apis and apis:
+              mod.API = f"android{apis[-1]}"
+              print(f"Adjusted mod.API to {mod.API}")
+
+          work = ws / "build_xos_work"
+          out_dir = ws / "output"
+          work.mkdir(parents=True, exist_ok=True)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          out_bin = out_dir / "xos_bridge"
+          mod.build_xos_bridge(bin_dir, work, out_bin)
+
+          assert out_bin.is_file() and out_bin.stat().st_size > 100000, "xos_bridge build failed!"
+          blob = out_bin.read_bytes()
+          assert b"channel hopping:" in blob, "xos_bridge missing 2026.12.06.5 channel hopping strings!"
+          print(f"[PASS] Built xos_bridge: {out_bin.stat().st_size} bytes")
+          subprocess.run(["file", str(out_bin)], check=True)
+          subprocess.run(["readelf", "-d", str(out_bin)], check=True)
+
+      - name: Setup Kernel Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zlib1g-dev dwarves pkg-config zip unzip curl python3 python3-pip python-is-python3
+          pip3 install --break-system-packages pyelftools
+
+      - name: Setup Official Google Clang 17 (Android NDK r26d for exact Shennong KCFI)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/toolchain"
+          cd "$GITHUB_WORKSPACE/toolchain"
+          curl -f -sSL --retry 3 -o ndk.zip "https://dl.google.com/android/repository/android-ndk-r26d-linux.zip"
+          unzip -q ndk.zip
+          rm -f ndk.zip
+          NDK_DIR=$(find "$GITHUB_WORKSPACE/toolchain" -maxdepth 1 -name "android-ndk-*" -type d | head -n 1)
+          LLVM_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "$LLVM_BIN" >> $GITHUB_PATH
+          echo "PATH=$LLVM_BIN:$PATH" >> $GITHUB_ENV
+          echo "LLVM=1" >> $GITHUB_ENV
+          echo "LLVM_IAS=1" >> $GITHUB_ENV
+          echo "ARCH=arm64" >> $GITHUB_ENV
+          echo "CROSS_COMPILE=aarch64-linux-gnu-" >> $GITHUB_ENV
+          "$LLVM_BIN/clang" --version
+
+      - name: Download ACK Kernel 6.1.157 (Commit 14047afecd8b)
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          curl -f -sSL --retry 3 -o ack-6.1.tar.gz "https://android.googlesource.com/kernel/common/+archive/14047afecd8bfcb7685edf2d88bb65bbffa31f25.tar.gz"
+          mkdir -p ack-6.1
+          tar -xzf ack-6.1.tar.gz -C ack-6.1
+          rm -f ack-6.1.tar.gz
+
+      - name: Prepare Kernel Headers (Exact Shennong 6.1.157 0x440 & GKI ABI)
+        run: |
+          cd "$GITHUB_WORKSPACE/ack-6.1"
+          rm -f .scmversion localversion*
+          touch .scmversion
+          make ARCH=arm64 LLVM=1 LOCALVERSION="" gki_defconfig
+          scripts/config --enable CONFIG_MODULES
+          scripts/config --enable CONFIG_WLAN
+          scripts/config --enable CONFIG_CFG80211
+          scripts/config --enable CONFIG_MAC80211
+          scripts/config --enable CONFIG_NL80211_TESTMODE
+          scripts/config --disable CONFIG_CFG80211_WEXT
+          scripts/config --disable CONFIG_MAC80211_DEBUGFS
+          scripts/config --enable CONFIG_DEBUG_INFO_BTF
+          scripts/config --enable CONFIG_DEBUG_INFO_BTF_MODULES
+          scripts/config --disable CONFIG_LOCALVERSION_AUTO
+          scripts/config --set-str CONFIG_LOCALVERSION "-android14-11-g14047afecd8b-ab16012876"
+          make ARCH=arm64 LLVM=1 LOCALVERSION="" olddefconfig
+          sed -i 's/next_path = strchr(s,/next_path = (char *)strchr(s,/g' tools/lib/bpf/libbpf.c 2>/dev/null || true
+          sed -i 's/s = strchr(s,/s = (char *)strchr(s,/g' tools/lib/bpf/libbpf.c 2>/dev/null || true
+          sed -i 's/-Werror//g' tools/bpf/resolve_btfids/Makefile 2>/dev/null || true
+          sed -i 's/-Werror//g' tools/lib/bpf/Makefile 2>/dev/null || true
+          sed -i 's/-Werror//g' tools/build/Makefile.build 2>/dev/null || true
+          make -j$(nproc) ARCH=arm64 LLVM=1 LOCALVERSION="" WERROR=0 HOSTCFLAGS="-w" modules_prepare
+          REL=$(cat include/config/kernel.release)
+          echo "Verified kernel.release: $REL"
+          if [ "$REL" != "6.1.157-android14-11-g14047afecd8b-ab16012876" ]; then
+            echo "FATAL: kernel.release mismatch ($REL)"
+            exit 1
+          fi
+
+      - name: Generate GKI 6.1.157 Module.symvers
+        shell: python
+        run: |
+          import os, re
+
+          stg_path = os.path.join(os.environ['GITHUB_WORKSPACE'], 'ack-6.1', 'android', 'abi_gki_aarch64.stg')
+          out_symvers = os.path.join(os.environ['GITHUB_WORKSPACE'], 'ack-6.1', 'Module.symvers')
+
+          stg_txt = open(stg_path, 'r', encoding='utf-8', errors='ignore').read()
+          entries = {}
+          for m in re.finditer(r'elf_symbol\s*\{([^}]+)\}', stg_txt):
+              blk = m.group(1)
+              nm = re.search(r'name:\s*"([^"]+)"', blk)
+              cr = re.search(r'crc:\s*(0x[0-9a-fA-F]+|\d+)', blk)
+              if nm and cr:
+                  entries[nm.group(1)] = (int(cr.group(1), 0) & 0xffffffff, 'vmlinux')
+
+          assert entries.get('module_layout', (None,))[0] == 0xea759d7f, "module_layout CRC mismatch in STG!"
+
+          lines = [f"0x{crc:08x}\t{sym}\t{mod}\tEXPORT_SYMBOL\t" for sym, (crc, mod) in sorted(entries.items())]
+          with open(out_symvers, 'w', encoding='utf-8') as f:
+              f.write('\n'.join(lines) + '\n')
+          print(f"Generated {out_symvers} with {len(lines)} verified GKI 6.1.157 symbol CRCs!")
+
+      - name: Extract wondertap.h & Patch wonder.ko (2026.12.06.5 for Linux 6.1 + DT-Free)
+        shell: python
+        run: |
+          import os, re, shutil, textwrap
+
+          ws = os.environ['GITHUB_WORKSPACE']
+          mi_dir = os.path.join(ws, 'miairdrop')
+          wonder_dir = os.path.join(ws, 'wonder')
+          if os.path.exists(wonder_dir):
+              shutil.rmtree(wonder_dir)
+          shutil.copytree(os.path.join(mi_dir, 'kernel', 'wonder'), wonder_dir)
+
+          # 1. Extract linux/android/wondertap.h directly from miairdrop/kernel/patches/wlan.patch
+          patch_txt = open(os.path.join(mi_dir, 'kernel', 'patches', 'wlan.patch'), 'r', encoding='utf-8').read()
+          m_wt = re.search(
+              r'diff --git a/qcacld-3\.0/core/wma/inc/linux/android/wondertap\.h.*?\n@@[^\n]*@@\n(.*?)(?=\ndiff --git |\Z)',
+              patch_txt, re.S
+          )
+          assert m_wt is not None, "Could not locate wondertap.h hunk in wlan.patch!"
+          wt_lines = []
+          for ln in m_wt.group(1).splitlines():
+              if ln.startswith('+'):
+                  wt_lines.append(ln[1:])
+              elif ln.startswith(' '):
+                  wt_lines.append(ln[1:])
+          wt_content = '\n'.join(wt_lines) + '\n'
+          assert '__WONDER_WONDERTAP_H__' in wt_content and 'struct wondertap_ops' in wt_content, "Extracted wondertap.h invalid!"
+          wt_inc_dir = os.path.join(wonder_dir, 'include', 'linux', 'android')
+          os.makedirs(wt_inc_dir, exist_ok=True)
+          open(os.path.join(wt_inc_dir, 'wondertap.h'), 'w', encoding='utf-8').write(wt_content)
+          print(f"[OK] Extracted wondertap.h ({len(wt_lines)} lines) from wlan.patch")
+
+          # 2. Patch wonder/main.c for Linux 6.1 + DT-free platform_device fallback
+          mc_path = os.path.join(wonder_dir, 'main.c')
+          mc = open(mc_path, 'r', encoding='utf-8').read()
+
+          if 'struct ctl_table table[2];' not in mc:
+              assert 'struct ctl_table table[1];' in mc, "ctl_table declaration not found in main.c"
+              mc = mc.replace('struct ctl_table table[1];', 'struct ctl_table table[2];', 1)
+
+          assert 'static int xiaomi_wonder_enable(const struct ctl_table *table,' in mc, "xiaomi_wonder_enable signature mismatch!"
+          mc = mc.replace(
+              'static int xiaomi_wonder_enable(const struct ctl_table *table,',
+              'static int xiaomi_wonder_enable(struct ctl_table *table,',
+              1
+          )
+
+          assert 'static void xiaomi_wonder_remove(struct platform_device *pdev)' in mc, "xiaomi_wonder_remove signature mismatch!"
+          mc = mc.replace(
+              'static void xiaomi_wonder_remove(struct platform_device *pdev)',
+              'static int xiaomi_wonder_remove(struct platform_device *pdev)',
+              1
+          )
+          assert 'of_node_put(ctx->provider_node);\n}' in mc, "xiaomi_wonder_remove closing brace anchor mismatch!"
+          mc = mc.replace('of_node_put(ctx->provider_node);\n}', 'of_node_put(ctx->provider_node);\n\treturn 0;\n}', 1)
+
+          nodt_helpers = textwrap.dedent("""\
+              static int xiaomi_wonder_compare_name(struct device *dev, void *data)
+              {
+              \tconst char *name = data;
+              \treturn dev_name(dev) && strcmp(dev_name(dev), name) == 0;
+              }
+
+              static struct platform_device *xiaomi_wonder_find_pdev_by_name(const char *name)
+              {
+              \tstruct device *dev = bus_find_device_by_name(&platform_bus_type, NULL, name);
+              \treturn dev ? to_platform_device(dev) : NULL;
+              }
+          """)
+          assert 'static int xiaomi_wonder_compare_of(' in mc, "xiaomi_wonder_compare_of anchor missing!"
+          mc = mc.replace('static int xiaomi_wonder_compare_of(', nodt_helpers + '\nstatic int xiaomi_wonder_compare_of(', 1)
+
+          assert 'pdev = of_find_device_by_node(ctx->provider_node);' in mc, "of_find_device_by_node anchor missing!"
+          mc = mc.replace(
+              'pdev = of_find_device_by_node(ctx->provider_node);',
+              'pdev = ctx->provider_node ? of_find_device_by_node(ctx->provider_node) : xiaomi_wonder_find_pdev_by_name("qcom,cnss-vendor-wlan-wonder");',
+              1
+          )
+
+          assert '\tif (!ctx->provider_node)\n\t\treturn -ENODEV;' in mc, "provider_node check anchor missing!"
+          mc = mc.replace(
+              '\tif (!ctx->provider_node)\n\t\treturn -ENODEV;',
+              '\t/* Allow no-DT fallback to platform device "qcom,cnss-vendor-wlan-wonder" */',
+              1
+          )
+
+          cm_anchor = '\tcomponent_match_add_release(dev, &match, xiaomi_wonder_release_of,\n\t\t\t\t    xiaomi_wonder_compare_of, of_node_get(ctx->provider_node));'
+          assert cm_anchor in mc, "component_match_add_release anchor missing!"
+          mc = mc.replace(
+              cm_anchor,
+              '\tif (ctx->provider_node)\n\t\tcomponent_match_add_release(dev, &match, xiaomi_wonder_release_of,\n\t\t\t\t\t    xiaomi_wonder_compare_of, of_node_get(ctx->provider_node));\n\telse\n\t\tcomponent_match_add(dev, &match, xiaomi_wonder_compare_name, "qcom,cnss-vendor-wlan-wonder");',
+              1
+          )
+
+          init_anchor = '\tnode = of_find_node_by_path(provider_path);\n\tif (!node) {\n\t\tret = -ENODEV;\n\t\tgoto unregister_driver;\n\t}'
+          assert init_anchor in mc, "xiaomi_wonder_init node check anchor missing!"
+          mc = mc.replace(init_anchor, '\tnode = of_find_node_by_path(provider_path);', 1)
+          open(mc_path, 'w', encoding='utf-8').write(mc)
+          print("[OK] Patched wonder/main.c cleanly")
+
+          # 3. Patch wonder/mac80211.c for Linux 6.1 ieee80211_ops + verify 2026.12.06.5 fixes present
+          m8_path = os.path.join(wonder_dir, 'mac80211.c')
+          m8 = open(m8_path, 'r', encoding='utf-8').read()
+          assert 'goto deliver;' in m8, "Missing 2026.12.06.5 truncated A-MSDU fix in mac80211.c!"
+          assert 'current_work() != &wonder->pdev_down_work' in m8, "Missing 2026.12.06.5 rmmod deadlock fix in mac80211.c!"
+
+          assert 'static void wonder_stop(struct ieee80211_hw *hw, bool suspended)' in m8, "wonder_stop anchor missing!"
+          m8 = m8.replace('static void wonder_stop(struct ieee80211_hw *hw, bool suspended)', 'static void wonder_stop(struct ieee80211_hw *hw)', 1)
+
+          m8_new, n_nan = re.subn(
+              r'static\s+int\s+wonder_stop_nan\s*\(([^)]*)\)',
+              r'static void wonder_stop_nan(\1)',
+              m8, count=1
+          )
+          assert n_nan == 1, "wonder_stop_nan signature not patched!"
+          m8 = m8_new
+          m8_new, n_ret = re.subn(
+              r'(static void wonder_stop_nan\([^)]*\)\s*\{[^}]*?)return\s+0\s*;',
+              r'\1return;',
+              m8, count=1, flags=re.S
+          )
+          assert n_ret == 1, "wonder_stop_nan return 0 not patched!"
+          m8 = m8_new
+
+          assert 'struct ieee80211_sta *sta = link_sta->sta;' in m8, "link_sta->sta anchor missing!"
+          m8 = m8.replace(
+              'struct ieee80211_sta *sta = link_sta->sta;',
+              'struct ieee80211_sta *sta = container_of(link_sta, struct ieee80211_sta, deflink);',
+              1
+          )
+          m8, n_ch = re.subn(r'^\s*\.(add|remove|change)_chanctx\s*=.*$', '', m8, flags=re.M)
+          assert n_ch == 3, f"Expected 3 chanctx ops stripped, got {n_ch}"
+          open(m8_path, 'w', encoding='utf-8').write(m8)
+          print("[OK] Patched wonder/mac80211.c cleanly (2026.12.06.5 fixes verified!)")
+
+          # 4. Patch band_config.c and debugfs.c for Linux 6.1
+          bc_path = os.path.join(wonder_dir, 'band_config.c')
+          bc = open(bc_path, 'r', encoding='utf-8').read()
+          assert '(const void __iftd __force *)' in bc, "band_config.c __iftd anchor missing!"
+          open(bc_path, 'w', encoding='utf-8').write(bc.replace('(const void __iftd __force *)', ''))
+
+          df_path = os.path.join(wonder_dir, 'debugfs.c')
+          df = open(df_path, 'r', encoding='utf-8').read()
+          assert '#include <linux/hex.h>' in df, "debugfs.c hex.h anchor missing!"
+          open(df_path, 'w', encoding='utf-8').write(df.replace('#include <linux/hex.h>', '#include <linux/kernel.h>'))
+
+          # 5. Create Kbuild for wonder.ko
+          kbuild_w = textwrap.dedent("""\
+              obj-m += wonder.o
+              wonder-y := main.o mac80211.o mac80211_txs.o nl80211_ven_cmd.o wondertap.o band_config.o debugfs.o ssr.o
+              ccflags-y += -I$(src) -I$(src)/include -DCONFIG_WONDER_SUPPORT=1
+          """)
+          open(os.path.join(wonder_dir, 'Kbuild'), 'w', encoding='utf-8').write(kbuild_w)
+          print("[OK] Created wonder/Kbuild cleanly")
+
+      - name: Compile wonder.ko (2026.12.06.5 for Shennong 6.1.157)
+        run: |
+          export ARCH=arm64
+          export LLVM=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export KERNEL_SRC="$GITHUB_WORKSPACE/ack-6.1"
+          export WERROR=0
+          export LOCALVERSION=""
+
+          cd "$GITHUB_WORKSPACE/wonder"
+          make -j$(nproc) -C "$KERNEL_SRC" M="$PWD" \
+            ARCH=arm64 LLVM=1 LOCALVERSION="" WERROR=0 \
+            KCFLAGS="-w -I$PWD/include -I$PWD" \
+            KBUILD_MODPOST_WARN=1 modules
+          cp wonder.ko "$GITHUB_WORKSPACE/output/"
+          llvm-strip --strip-debug "$GITHUB_WORKSPACE/output/wonder.ko"
+          ls -lh "$GITHUB_WORKSPACE/output"
+
+      - name: Verify 100% Panic-Safe Shennong 6.1.157 Binary ABI Gate
+        shell: python
+        working-directory: ${{ github.workspace }}/output
+        run: |
+          import os, struct
+          from collections import defaultdict
+          from elftools.elf.elffile import ELFFile
+
+          EXPECTED_VERMAGIC = "6.1.157-android14-11-g14047afecd8b-ab16012876 SMP preempt mod_unload modversions aarch64"
+          EXPECTED_TM_SIZE = 0x440
+          EXPECTED_INIT_OFF = 0x170
+          EXPECTED_EXIT_OFF = 0x3d8
+          EXPECTED_LAYOUT_CRC = 0xea759d7f
+          EXPECTED_INIT_KCFI = 0x36b1c5a6
+
+          fn = 'wonder.ko'
+          assert os.path.exists(fn), f"Missing built module: {fn}"
+          assert os.path.exists('xos_bridge'), "Missing built binary: xos_bridge"
+
+          with open(fn, 'rb') as f:
+              elf = ELFFile(f)
+              mi = elf.get_section_by_name('.modinfo')
+              vm_list = [x.decode('latin1', errors='ignore').split('=', 1)[1]
+                         for x in mi.data().split(b'\x00') if x.startswith(b'vermagic=')]
+              assert vm_list == [EXPECTED_VERMAGIC], f"{fn}: vermagic mismatch: {vm_list}"
+
+              tm = elf.get_section_by_name('.gnu.linkonce.this_module')
+              assert tm is not None and tm['sh_size'] == EXPECTED_TM_SIZE, f"{fn}: this_module={hex(tm['sh_size'])}"
+              rs = elf.get_section_by_name('.rela.gnu.linkonce.this_module')
+              st = elf.get_section_by_name('.symtab')
+              relmap = {st.get_symbol(r['r_info_sym']).name: r['r_offset'] for r in rs.iter_relocations()}
+              assert relmap.get('init_module') == EXPECTED_INIT_OFF, f"{fn}: init_off={relmap.get('init_module')}"
+              assert relmap.get('cleanup_module') == EXPECTED_EXIT_OFF, f"{fn}: exit_off={relmap.get('cleanup_module')}"
+
+              init_sym = [s for s in st.iter_symbols() if s.name == 'init_module'][0]
+              init_sec = elf.get_section(init_sym['st_shndx'])
+              kcfi_word = struct.unpack_from('<I', init_sec.data(), init_sym['st_value'] - 4)[0]
+              assert kcfi_word == EXPECTED_INIT_KCFI, f"{fn}: init KCFI={hex(kcfi_word)}"
+
+              vsec = elf.get_section_by_name('__versions')
+              vd = vsec.data()
+              vers = {}
+              for o in range(0, len(vd), 64):
+                  crc = struct.unpack_from('<Q', vd, o)[0] & 0xffffffff
+                  nm = vd[o+8:o+64].split(b'\x00', 1)[0].decode('latin1', errors='ignore')
+                  if nm:
+                      vers[nm] = crc
+              assert vers.get('module_layout') == EXPECTED_LAYOUT_CRC, f"{fn}: module_layout={hex(vers.get('module_layout', 0))}"
+
+              undefs = sorted(set(s.name for s in st.iter_symbols() if s.name and s['st_shndx'] == 'SHN_UNDEF'))
+              missing_crc = [u for u in undefs if u[:55] not in vers or vers[u[:55]] == 0]
+              assert not missing_crc, f"{fn}: symbols missing Modversions CRC: {missing_crc}"
+
+              obj_sizes = defaultdict(set)
+              for s in st.iter_symbols():
+                  if s.name and s['st_info']['type'] == 'STT_OBJECT' and s['st_size'] > 0:
+                      obj_sizes[s.name].add(s['st_size'])
+              assert 960 in obj_sizes['wonder_mac80211_ops'], f"wonder_mac80211_ops={obj_sizes['wonder_mac80211_ops']}"
+
+              print(f"[PASS] wonder.ko  | size={os.path.getsize(fn)}B | this_module=0x440 | KCFI=0x36b1c5a6 | CRCs={len(vers)} (100% covered) | ops=960B")
+              print(f"[PASS] xos_bridge | size={os.path.getsize('xos_bridge')}B")
+
+      - name: Upload v4 Update Artifact (wonder.ko + xos_bridge)
+        uses: actions/upload-artifact@v4
+        with:
+          name: miairdrop-shennong-v4-202612065
+          path: |
+            ${{ github.workspace }}/output/wonder.ko
+            ${{ github.workspace }}/output/xos_bridge
