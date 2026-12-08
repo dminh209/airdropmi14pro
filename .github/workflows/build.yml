@@ -759,11 +759,10 @@ jobs:
           open(mc_path, 'w', encoding='utf-8').write(mc)
 
           # 4b. Patch wonder/mac80211.c for Linux 6.1 ieee80211_ops
+          # Note: ACK 6.1.157 struct ieee80211_ops::stop_nan already returns int (do NOT change wonder_stop_nan to void!)
           m8_path = os.path.join(wonder_dir, 'mac80211.c')
           m8 = open(m8_path, 'r', encoding='utf-8').read()
           m8 = m8.replace('static void wonder_stop(struct ieee80211_hw *hw, bool suspended)', 'static void wonder_stop(struct ieee80211_hw *hw)')
-          m8 = re.sub(r'static\s+int\s+wonder_stop_nan\s*\(([^)]*)\)', r'static void wonder_stop_nan(\1)', m8, count=1)
-          m8 = re.sub(r'(static void wonder_stop_nan\([^)]*\)\s*\{[^}]*?)return\s+0\s*;', r'\1return;', m8, flags=re.S)
           m8 = m8.replace('struct ieee80211_sta *sta = link_sta->sta;', 'struct ieee80211_sta *sta = container_of(link_sta, struct ieee80211_sta, deflink);')
           m8 = re.sub(r'^\s*\.(add|remove|change)_chanctx\s*=.*$', '', m8, flags=re.M)
           open(m8_path, 'w', encoding='utf-8').write(m8)
@@ -1005,4 +1004,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: airdrop-drivers-sm8650-61157-miairdrop
-          path: ${{ github.workspace }}/output/airdrop-8gen3-261208.zip
+          path: ${{ github.workspace }}/output/airdrop-drivers-sm8650-61157-miairdrop.zip
